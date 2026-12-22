@@ -60,7 +60,10 @@ def _resolve(api_key, pending):
                           data=json.dumps(body).encode(),
                           headers={**_headers(api_key), "Content-Type": "application/json"},
                           method="POST")
-        data = _call(request, min(TIMEOUT, remaining))
+        try:
+            data = _call(request, remaining)
+        except Exception:  # pylint: disable=broad-exception-caught
+            break  # Keep what earlier rounds resolved.
         rows = data.get("results")
         if not isinstance(rows, list):
             break
@@ -102,6 +105,9 @@ def search(query: str) -> str:
     api_key = os.getenv("SEARCHAPI_API_KEY", "").strip()
     if not api_key:
         raise ValueError("SEARCHAPI_API_KEY must be set to use SEARCH_PROVIDER=searchapi")
+    if not (api_key.isascii() and api_key.isprintable()):
+        # http.client would repeat the whole header, key included, in its error.
+        raise ValueError("SEARCHAPI_API_KEY contains invalid characters")
     request = Request(f"{ENDPOINT}?{urlencode({'engine': 'google', 'q': query})}",
                       headers=_headers(api_key), method="GET")
     data = _call(request, TIMEOUT)
@@ -115,15 +121,13 @@ def search(query: str) -> str:
         return "No results found."
     if not isinstance(hits, list):
         raise ValueError("SearchApi response has no organic_results")
-    hits = [hit for hit in hits if isinstance(hit, dict) and hit.get("link")][:MAX_RESULTS]
+    rows = hits
+    hits = [hit for hit in rows if isinstance(hit, dict) and hit.get("link")][:MAX_RESULTS]
+    if rows and not hits:
+        raise ValueError("SearchApi response has no usable organic_results")
     tokens = {str(index): hit["link_token"] for index, hit in enumerate(hits)
               if hit.get("link_token")}
-    resolved = {}
-    if tokens and _resolve_enabled():
-        try:
-            resolved = _resolve(api_key, tokens)
-        except Exception:  # pylint: disable=broad-exception-caught
-            resolved = {}
+    resolved = _resolve(api_key, tokens) if tokens and _resolve_enabled() else {}
     results = []
     for index, hit in enumerate(hits):
         link = resolved.get(str(index), hit["link"])

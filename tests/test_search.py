@@ -382,7 +382,7 @@ class SearchApiSearchTests(TestCase):
 
     def transport(self, request, timeout):
         """Observe the outbound request: destination, identification, key and body."""
-        self.assertLessEqual(timeout, 30)
+        self.assertLessEqual(timeout, 60 if request.method == "POST" else 30)
         self.assertEqual(request.get_header("User-agent"), searchapi_search.USER_AGENT)
         self.assertEqual(request.get_header("Authorization"), "Bearer searchapi-key")
         if request.method == "POST":
@@ -435,6 +435,24 @@ class SearchApiSearchTests(TestCase):
                       memory)
         self.assertNotIn("Command returned an error", memory)
 
+    def test_failed_round_keeps_earlier_links(self):
+        """A failure in a later resolve round does not lose the links already resolved."""
+        self.resolved = [self.resolved[0], ["not an object"]]
+        with patch("searchapi_search.urlopen", side_effect=self.transport):
+            memory = SearchTests.act(make_agent("searchapi"))
+        self.assertEqual(len(self.resolves), 2)
+        self.assertIn("Reference guide\nhttps://documentation.help/py", memory)
+        self.assertIn("Pending guide (example.org)", memory)
+
+    def test_malformed_key_is_not_repeated(self):
+        """A key that cannot be a header is refused without showing it to the agent."""
+        os.environ["SEARCHAPI_API_KEY"] = "secret\nkey"
+        with patch("searchapi_search.urlopen") as network:
+            memory = SearchTests.act(make_agent("searchapi"))
+            network.assert_not_called()
+        self.assertIn("contains invalid characters", memory)
+        self.assertNotIn("secret", memory)
+
     def test_resolve_stops_at_error_rows(self):
         """A token returned with an error is not sent again."""
         self.resolved = [{"results": [{"id": "1", "link_token": "token-a", "error": "gone"},
@@ -486,9 +504,11 @@ class SearchApiSearchTests(TestCase):
         """Invalid payloads are errors; Google's empty answers are a normal observation."""
         for body, expected in ((b"invalid json", "Command returned an error"),
                                (b"[]", "not a JSON object"),
-                               (b'{"error":"Quota exceeded"}', "SearchApi error: Quota exceeded"),
+                               (b'{"error":"Something broke"}', "SearchApi error: Something broke"),
                                (b'{"search_metadata":{"status":"Error"}}',
                                 "SearchApi response has no organic_results"),
+                               (b'{"organic_results":[{"title":"no link"}]}',
+                                "no usable organic_results"),
                                (b"x" * (searchapi_search.MAX_RESPONSE_BYTES + 1), "too large"),
                                (b'{"error":"Google didn\'t return any results."}',
                                 "No results found."),
