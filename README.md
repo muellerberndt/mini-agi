@@ -53,9 +53,19 @@ and snippet. No additional dependencies are needed. Queries are sent to Outcrawl
 errors such as an invalid key or spent credits are returned to the agent without
 switching providers.
 
+To use [SearchApi](https://www.searchapi.io/docs/google) Google search, set
+`SEARCH_PROVIDER=searchapi` and `SEARCHAPI_API_KEY` in `.env`. It returns up to five
+Google results with title, URL and snippet. Google often wraps result links in
+`google.com/goto` redirects; MiniAGI swaps those for the publisher URL with SearchApi's
+Google Resolve API, which can add up to 60 seconds to a search. Set
+`SEARCHAPI_RESOLVE_LINKS=false` to skip that step; a link that is not resolved keeps
+the redirect and shows the site's domain next to its title. No additional dependencies
+are needed. Queries are sent to SearchApi; errors such as an invalid key are returned
+to the agent without switching providers.
+
 Set `SEARCH_PROVIDER=duckduckgo` to select DuckDuckGo explicitly, or
 `SEARCH_PROVIDER=none` to disable the `web_search` command. The existing
-`PROMPT_USER` confirmation still applies. Parallel and Outcrawl requests have a 30-second
+`PROMPT_USER` confirmation still applies. Parallel, Outcrawl and SearchApi requests have a 30-second
 socket timeout; Ctrl-C interrupts a request. URL ingestion still uses MiniAGI's
 existing `ingest_data` and `process_data` commands.
 

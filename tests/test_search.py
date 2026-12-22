@@ -16,6 +16,7 @@ from urllib.error import HTTPError
 from miniagi import MiniAGI
 import parallel_search
 import outcrawl_search
+import searchapi_search
 
 
 class Response(io.BytesIO):
@@ -348,6 +349,188 @@ class OutcrawlSearchTests(TestCase):
             with self.assertRaises(KeyboardInterrupt):
                 SearchTests.act(agent)
             self.assertEqual(agent.agent.memory, [])
+
+
+class SearchApiSearchTests(TestCase):
+    """Verify the SearchApi provider through the agent's dispatcher and REST wire I/O."""
+
+    def setUp(self):
+        self.environment = patch.dict(os.environ, {"SEARCHAPI_API_KEY": " searchapi-key "},
+                                      clear=True)
+        self.environment.start()
+        self.addCleanup(self.environment.stop)
+        sleep = patch("searchapi_search.time.sleep")
+        self.sleeps = sleep.start()
+        self.addCleanup(sleep.stop)
+        self.searches = []
+        self.resolves = []
+        self.failure = None
+        self.body = {"search_metadata": {"status": "Success"}, "organic_results": [
+            {"title": "Python documentation", "link": "https://docs.python.org/3/",
+             "snippet": "Language reference", "domain": "docs.python.org"},
+            {"title": "no link", "snippet": "dropped"},
+            {"title": "Reference guide", "link": "https://www.google.com/goto?url=abc",
+             "link_token": "token-a", "domain": "documentation.help", "snippet": "Guide"},
+            {"title": "Pending guide", "link": "https://www.google.com/goto?url=def",
+             "link_token": "token-b", "domain": "example.org", "snippet": "Later"},
+        ]}
+        self.resolved = [{"results": [{"id": "1", "link": "https://documentation.help/py"},
+                                      {"id": "2", "link_token": "token-b"}],
+                          "retry_after": 3},
+                         {"results": [{"id": "2", "link_token": "token-b"}]},
+                         {"results": [{"id": "2", "link_token": "token-b"}]}]
+
+    def transport(self, request, timeout):
+        """Observe the outbound request: destination, identification, key and body."""
+        self.assertLessEqual(timeout, 60 if request.method == "POST" else 30)
+        self.assertEqual(request.get_header("User-agent"), searchapi_search.USER_AGENT)
+        self.assertEqual(request.get_header("Authorization"), "Bearer searchapi-key")
+        if request.method == "POST":
+            self.assertEqual(request.full_url,
+                             "https://www.searchapi.io/api/v1/search?engine=google_resolve")
+            self.resolves.append(json.loads(request.data))
+            return Response(json.dumps(self.resolved.pop(0)).encode())
+        self.assertEqual(request.method, "GET")
+        self.searches.append(request.full_url)
+        if self.failure:
+            raise self.failure
+        return Response(json.dumps(self.body).encode())
+
+    def test_results_reach_memory(self):
+        """Results become title, URL and snippet blocks; redirects resolve; nothing falls back."""
+        with patch("searchapi_search.urlopen", side_effect=self.transport), \
+                patch("outcrawl_search.urlopen") as outcrawl, patch("commands.DDGS") as ddgs:
+            memory = SearchTests.act(make_agent("searchapi"))
+            outcrawl.assert_not_called()
+            ddgs.assert_not_called()
+        self.assertEqual(self.searches, ["https://www.searchapi.io/api/v1/search?"
+                                         "engine=google&q=Python+reference+manual"])
+        self.assertEqual(self.resolves, [
+            {"results": [{"link_token": "token-a", "id": "1"},
+                         {"link_token": "token-b", "id": "2"}]},
+            {"results": [{"link_token": "token-b", "id": "2"}]},
+            {"results": [{"link_token": "token-b", "id": "2"}]}])
+        self.assertEqual(self.sleeps.call_args_list[0].args, (3,))
+        self.assertIn("Python documentation\nhttps://docs.python.org/3/\nLanguage reference",
+                      memory)
+        self.assertIn("Reference guide\nhttps://documentation.help/py\nGuide", memory)
+        self.assertIn("Pending guide (example.org)\nhttps://www.google.com/goto?url=def",
+                      memory)
+        self.assertNotIn("dropped", memory)
+
+    def test_resolve_switch_and_failure_keep_redirects(self):
+        """SEARCHAPI_RESOLVE_LINKS=false skips the Resolve API; a failing one keeps redirects."""
+        os.environ["SEARCHAPI_RESOLVE_LINKS"] = "false"
+        with patch("searchapi_search.urlopen", side_effect=self.transport):
+            memory = SearchTests.act(make_agent("searchapi"))
+        self.assertEqual(self.resolves, [])
+        self.assertIn("Reference guide (documentation.help)\nhttps://www.google.com/goto?url=abc",
+                      memory)
+        del os.environ["SEARCHAPI_RESOLVE_LINKS"]
+        self.resolved = [{"error": "boom"}]
+        with patch("searchapi_search.urlopen", side_effect=self.transport):
+            memory = SearchTests.act(make_agent("searchapi"))
+        self.assertEqual(len(self.resolves), 1)
+        self.assertIn("Reference guide (documentation.help)\nhttps://www.google.com/goto?url=abc",
+                      memory)
+        self.assertNotIn("Command returned an error", memory)
+
+    def test_failed_round_keeps_earlier_links(self):
+        """A failure in a later resolve round does not lose the links already resolved."""
+        self.resolved = [self.resolved[0], ["not an object"]]
+        with patch("searchapi_search.urlopen", side_effect=self.transport):
+            memory = SearchTests.act(make_agent("searchapi"))
+        self.assertEqual(len(self.resolves), 2)
+        self.assertIn("Reference guide\nhttps://documentation.help/py", memory)
+        self.assertIn("Pending guide (example.org)", memory)
+
+    def test_malformed_key_is_not_repeated(self):
+        """A key that cannot be a header is refused without showing it to the agent."""
+        os.environ["SEARCHAPI_API_KEY"] = "secret\nkey"
+        with patch("searchapi_search.urlopen") as network:
+            memory = SearchTests.act(make_agent("searchapi"))
+            network.assert_not_called()
+        self.assertIn("contains invalid characters", memory)
+        self.assertNotIn("secret", memory)
+
+    def test_resolve_stops_at_error_rows(self):
+        """A token returned with an error is not sent again."""
+        self.resolved = [{"results": [{"id": "1", "link_token": "token-a", "error": "gone"},
+                                      {"id": "2", "link": "https://example.org/later"}]}]
+        with patch("searchapi_search.urlopen", side_effect=self.transport):
+            memory = SearchTests.act(make_agent("searchapi"))
+        self.assertEqual(len(self.resolves), 1)
+        self.sleeps.assert_not_called()
+        self.assertIn("Reference guide (documentation.help)", memory)
+        self.assertIn("Pending guide\nhttps://example.org/later", memory)
+
+    def test_env_choice(self):
+        """SEARCH_PROVIDER=searchapi selects SearchApi at agent creation."""
+        with patch.dict(os.environ, {"SEARCH_PROVIDER": "searchapi",
+                                     "SEARCHAPI_RESOLVE_LINKS": "0"}), \
+                patch("searchapi_search.urlopen", side_effect=self.transport):
+            self.assertIn("Python documentation", SearchTests.act(make_agent()))
+        self.assertEqual(len(self.searches), 1)
+
+    def test_missing_key_and_empty_query_never_contact_service(self):
+        """Local validation runs before any request."""
+        with patch("searchapi_search.urlopen") as network:
+            self.assertIn("must not be empty", SearchTests.act(make_agent("searchapi"), "  "))
+            for value in (None, "  "):
+                with self.subTest(value=value), patch.dict(os.environ):
+                    if value is None:
+                        del os.environ["SEARCHAPI_API_KEY"]
+                    else:
+                        os.environ["SEARCHAPI_API_KEY"] = value
+                    self.assertIn("SEARCHAPI_API_KEY must be set",
+                                  SearchTests.act(make_agent("searchapi")))
+            network.assert_not_called()
+
+    def test_http_errors_become_observations(self):
+        """Key and rate-limit failures reach the agent without switching providers."""
+        for code, reason in ((401, "invalid SEARCHAPI_API_KEY"), (429, "rate limited"),
+                             (500, "Internal Server Error")):
+            self.failure = HTTPError(searchapi_search.ENDPOINT, code, "Internal Server Error",
+                                     {}, None)
+            with self.subTest(code=code), \
+                    patch("searchapi_search.urlopen", side_effect=self.transport), \
+                    patch("commands.DDGS") as ddgs:
+                memory = SearchTests.act(make_agent("searchapi"))
+                self.assertIn("Command returned an error", memory)
+                self.assertIn(f"SearchApi HTTP error {code}: {reason}", memory)
+                ddgs.assert_not_called()
+
+    def test_malformed_and_empty_responses(self):
+        """Invalid payloads are errors; Google's empty answers are a normal observation."""
+        for body, expected in ((b"invalid json", "Command returned an error"),
+                               (b"[]", "not a JSON object"),
+                               (b'{"error":"Something broke"}', "SearchApi error: Something broke"),
+                               (b'{"search_metadata":{"status":"Error"}}',
+                                "SearchApi response has no organic_results"),
+                               (b'{"organic_results":[{"title":"no link"}]}',
+                                "no usable organic_results"),
+                               (b"x" * (searchapi_search.MAX_RESPONSE_BYTES + 1), "too large"),
+                               (b'{"error":"Google didn\'t return any results."}',
+                                "No results found."),
+                               (b'{"search_metadata":{"status":"Success"}}', "No results found."),
+                               (b'{"organic_results":[]}', "No results found.")):
+            with self.subTest(body=body[:30]), \
+                    patch("searchapi_search.urlopen", return_value=Response(body)):
+                self.assertIn(expected, SearchTests.act(make_agent("searchapi")))
+
+    def test_cancellation_propagates(self):
+        """Ctrl-C aborts instead of becoming an observation, also while resolving links."""
+        for failure in ("search", "resolve"):
+            def interrupt(request, timeout, failure=failure):
+                if failure == "search" or request.method == "POST":
+                    raise KeyboardInterrupt()
+                return self.transport(request, timeout)
+            with self.subTest(failure=failure), \
+                    patch("searchapi_search.urlopen", side_effect=interrupt):
+                agent = make_agent("searchapi")
+                with self.assertRaises(KeyboardInterrupt):
+                    SearchTests.act(agent)
+                self.assertEqual(agent.agent.memory, [])
 
 
 if __name__ == "__main__":
